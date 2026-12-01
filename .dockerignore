@@ -1,0 +1,13 @@
+node_modules
+build
+.svelte-kit
+.vercel
+.git
+.vscode
+.env
+.env.*
+!.env.example
+docs
+*.md
+Dockerfile
+.dockerignore

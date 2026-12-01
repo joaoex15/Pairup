@@ -1,4 +1,5 @@
-import adapter from '@sveltejs/adapter-auto';
+import adapterAuto from '@sveltejs/adapter-auto';
+import adapterNode from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { loadEnv } from 'vite';
 
@@ -23,7 +24,9 @@ const fontesArquivos = 'https://fonts.gstatic.com';
 const config = {
     preprocess: vitePreprocess(),
     kit: {
-        adapter: adapter(),
+        // Na Vercel (VERCEL=1 no build) usa o adapter-auto; fora dela (Docker) gera um
+        // servidor Node em build/, iniciado com "node build".
+        adapter: process.env.VERCEL ? adapterAuto() : adapterNode({ out: 'build' }),
         alias: {
             '$lib': 'src/lib',
             '$lib/*': 'src/lib/*'
