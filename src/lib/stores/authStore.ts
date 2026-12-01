@@ -2,7 +2,7 @@
 import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
 import { goto } from '$app/navigation';
-import { isTokenValid, getToken, setToken, removeToken, apiGetMe, onUnauthorized } from '$lib/services/api';
+import { isTokenValid, getToken, setToken, removeToken, apiGetMe, apiLogout, apiUpdateMe, onUnauthorized } from '$lib/services/api';
 
 export interface AuthUser {
     id: string;
@@ -41,7 +41,7 @@ function loadUser(): AuthUser | null {
 }
 
 function createAuthStore() {
-    const { subscribe, set } = writable<AuthState>({
+    const { subscribe, set, update } = writable<AuthState>({
         user: null,
         isAuthenticated: false,
         isLoading: true
@@ -92,21 +92,44 @@ function createAuthStore() {
         set({ user, isAuthenticated: true, isLoading: false });
     }
 
-    function logout(redirectToHome: boolean = true): void {
+    /**
+     * Sai da conta. Por padrão revoga os tokens no backend (POST /users/logout)
+     * antes de limpar a sessão local — best-effort: se falhar, limpa mesmo assim.
+     */
+    async function logout(redirectToHome: boolean = true, revogar: boolean = true): Promise<void> {
         if (!browser) return;
+        if (revogar && getToken()) {
+            try { await apiLogout(); } catch { /* best-effort */ }
+        }
         clearSession();
-        if (redirectToHome) goto('/');
+        if (redirectToHome) await goto('/');
     }
 
-    // 401 em qualquer requisição → limpa a store (não só o localStorage)
+    /**
+     * PUT /users/me + atualização da store. Se o e-mail mudar, o backend devolve
+     * um token novo (o antigo deixa de valer); apiUpdateMe já o grava.
+     */
+    async function atualizarConta(dados: Parameters<typeof apiUpdateMe>[0]) {
+        const res = await apiUpdateMe(dados);
+        if (res.data) {
+            const { id, email, nome } = res.data;
+            const user: AuthUser = { id, email, nome };
+            saveUser(user);
+            update(s => ({ ...s, user, isAuthenticated: true, isLoading: false }));
+        }
+        return res;
+    }
+
+    // 401 em qualquer requisição → limpa a store (não só o localStorage).
+    // Não revoga no backend: o token já é inválido e a chamada daria outro 401.
     onUnauthorized(() => {
         const path = browser ? window.location.pathname : '/';
-        logout(!path.includes('/auth') && path !== '/');
+        void logout(!path.includes('/auth') && path !== '/', false);
     });
 
     initialize();
 
-    return { subscribe, login, logout };
+    return { subscribe, login, logout, atualizarConta };
 }
 
 export const authStore = createAuthStore();

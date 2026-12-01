@@ -3,7 +3,7 @@
     import { goto } from '$app/navigation';
     import { browser } from '$app/environment';
     import { authStore } from '$lib/stores/authStore';
-    import { apiGetMe, apiGetMyProfile, setToken } from '$lib/services/api';
+    import { apiGetMe, apiGetMyProfile, consumirOAuthPendente, removeToken, setToken } from '$lib/services/api';
     import { perfilPendente } from '$lib/utils/pessoa';
 
     let status: 'loading' | 'success' | 'error' = 'loading';
@@ -12,18 +12,27 @@
     onMount(async () => {
         if (!browser) return;
         
-        try {
-            // O backend manda o token no fragmento (#token=...), que não vai para logs nem Referer.
-            // A query (?token=) fica só como compatibilidade com backend antigo.
-            const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-            const query = new URLSearchParams(window.location.search);
-            const token = hash.get('token') ?? query.get('token');
+        // Lê o token do fragmento (#token=...), que não vai para logs nem Referer.
+        // A query (?token=) não é aceita: deixaria o token em logs/histórico.
+        const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const token = hash.get('token');
+        const nonce = hash.get('nonce');
 
-            // Tira o token da barra de endereço/histórico antes de qualquer outra coisa
-            if (window.history?.replaceState) {
-                window.history.replaceState({}, '', window.location.pathname);
+        // Tira o token da barra de endereço/histórico antes de qualquer outra coisa
+        try {
+            window.history?.replaceState?.({}, '', window.location.pathname);
+        } catch { /* ignora */ }
+
+        // Proteção contra login CSRF: só aceita o token se o nonce devolvido pelo
+        // backend for igual ao que esta aba gravou em redirectToGoogleOAuth. Uso único.
+        const loginIniciadoAqui = consumirOAuthPendente(nonce);
+        let tokenSalvo = false;
+
+        try {
+            if (!loginIniciadoAqui) {
+                throw new Error('Login não iniciado por este navegador ou expirado. Tente entrar novamente.');
             }
-            
+
             // ✅ Verifica se o token existe na URL
             if (!token) {
                 throw new Error('Token não encontrado na URL de callback');
@@ -31,6 +40,7 @@
 
             // ✅ Salva o token primeiro
             setToken(token);
+            tokenSalvo = true;
             
             // ✅ Busca os dados do usuário via API autenticada
             const userRes = await apiGetMe();
@@ -58,11 +68,6 @@
                 token
             );
 
-            // ✅ Limpa os parâmetros sensíveis da URL imediatamente após leitura
-            if (window.history?.replaceState) {
-                window.history.replaceState({}, '', window.location.pathname);
-            }
-
             status = 'success';
             
             // ✅ Redireciona baseado na existência do perfil
@@ -72,6 +77,8 @@
             
         } catch (e) {
             console.error('[Callback] Erro:', e);
+            // Não deixa token não validado (ou de outra pessoa) guardado
+            if (tokenSalvo) removeToken();
             status = 'error';
             errorMessage = e instanceof Error ? e.message : 'Erro ao processar login';
             

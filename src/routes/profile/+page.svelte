@@ -1,7 +1,6 @@
 <!-- src/routes/profile/+page.svelte -->
 <script lang="ts">
     import { onMount } from 'svelte';
-    import { goto } from '$app/navigation';
     import { authStore } from '$lib/stores/authStore';
     import {
         apiGetMyProfile, apiUpdateMyProfile, apiDeleteMyProfile,
@@ -102,7 +101,6 @@
 
     const fotosDoServidor = (imagens?: ImagemResponse[]): Foto[] =>
         (imagens ?? [])
-            .filter(img => img.ativa !== false)
             .map(img => ({
                 id:        img.id,
                 url:       resolveImageUrl(img.url),
@@ -170,7 +168,7 @@
         }
     };
 
-    const handleLogout = () => { authStore.logout(); goto('/'); };
+    const handleLogout = async () => { await authStore.logout(); };
 
     const handleDeleteAccount = async () => {
         showDeleteConfirm = false;
@@ -181,8 +179,8 @@
             if (perfilRes.error) throw new Error(perfilRes.error);
             const contaRes = await apiDeleteMe();
             if (contaRes.error) throw new Error(contaRes.error);
-            authStore.logout();
-            await goto('/');
+            // Conta já apagada: não precisa revogar no backend (daria 401)
+            await authStore.logout(true, false);
         } catch (e) {
             globalError = handleApiError(e);
             loading = false;

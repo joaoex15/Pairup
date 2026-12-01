@@ -6,7 +6,7 @@ import { goto } from '$app/navigation';
 import type {
     ApiResponse, DislikeResponse, Genero, ImagemUploadResponse, Interesse, LikeResponse, LikeResultResponse,
     LoginResponse, MatchResponse, PageResponse, PessoaCompletaDTO, PessoaPayload, PessoaPerfilDTO,
-    PessoaRedesSociaisDTO, TagResponse, UserResponse
+    PessoaRedesSociaisDTO, TagResponse, UserResponse, UserUpdateResponse
 } from './types';
 
 export type * from './types';
@@ -118,8 +118,9 @@ function authHeaders(): Record<string, string> {
 // ─── Request base ─────────────────────────────────────────────────────────────
 
 /**
- * O backend devolve erro em quatro formatos: { erro } (GlobalExceptionHandler, JwtFilter),
- * { erro, campos[] } (validação), { error } (PessoaController) e { mensagem } (imagens).
+ * O backend devolve erro como { erro } em todas as rotas (com { erro, campos[] } na
+ * validação). { mensagem } aparece em respostas de sucesso/erro de imagens e no
+ * desfazer match; { error }/{ message } ficam só como compatibilidade.
  */
 function extrairErro(body: unknown, status: number): string {
     if (typeof body === 'string') return body || `HTTP ${status}`;
@@ -129,6 +130,8 @@ function extrairErro(body: unknown, status: number): string {
     const msg = b.erro ?? b.error ?? b.mensagem ?? b.message ?? `HTTP ${status}`;
     return b.campos?.length ? `${msg}: ${b.campos.join('; ')}` : msg;
 }
+
+const SEM_TRATAR_401 = new Set(['/users/login', '/users/logout']);
 
 async function enviar<T>(endpoint: string, init: RequestInit): Promise<ApiResponse<T>> {
     if (!checkRateLimit(endpoint)) {
@@ -143,7 +146,9 @@ async function enviar<T>(endpoint: string, init: RequestInit): Promise<ApiRespon
         });
 
         // /users/login responde 401 para senha errada — isso nao e sessao expirada.
-        if (res.status === 401 && endpoint !== '/users/login') {
+        // /users/logout com 401 (token ja revogado/expirado) nao pode disparar o
+        // onUnauthorized, senao o logout chamaria a si mesmo.
+        if (res.status === 401 && !SEM_TRATAR_401.has(endpoint)) {
             handleUnauthorized();
         }
 
@@ -201,12 +206,23 @@ export const apiRegister = (user: { nome: string; email: string; password: strin
 /** GET /users/me */
 export const apiGetMe = () => request<UserResponse>('/users/me');
 
-/** PUT /users/me — trocar o e-mail exige senhaAtual (conta Google não troca e-mail). */
-export const apiUpdateMe = (user: Partial<Pick<UserResponse, 'email' | 'nome'>> & { senhaAtual?: string }) =>
-    request<UserResponse>('/users/me', {
+/**
+ * PUT /users/me — trocar o e-mail exige senhaAtual (conta Google não troca e-mail).
+ * Se o e-mail mudar, o backend revoga os tokens antigos e devolve `token` novo,
+ * que já é gravado aqui. Para atualizar também a store, use authStore.atualizarConta.
+ */
+export const apiUpdateMe = async (user: Partial<Pick<UserResponse, 'email' | 'nome'>> & { senhaAtual?: string }) => {
+    const res = await request<UserUpdateResponse>('/users/me', {
         method: 'PUT',
         body:   JSON.stringify(user),
     });
+    if (res.data?.token) setToken(res.data.token);
+    return res;
+};
+
+/** POST /users/logout (204) — revoga todos os tokens do usuário no backend. */
+export const apiLogout = () =>
+    request<void>('/users/logout', { method: 'POST', signal: AbortSignal.timeout(5000) });
 
 /** DELETE /users/me */
 export const apiDeleteMe = () => request('/users/me', { method: 'DELETE' });
@@ -291,9 +307,9 @@ export const apiGetMyMatches = (page = 0, size = 20) =>
 export const apiGetMatchRedesSociais = (matchId: string) =>
     request<PessoaRedesSociaisDTO>(`/matches/${matchId}/redes-sociais`);
 
-/** PUT /matches/desfazer/{matchId} */
+/** PUT /matches/desfazer/{matchId} — sucesso: { mensagem }; quem não participa recebe 404 { erro }. */
 export const apiDesfazerMatch = (matchId: string) =>
-    request(`/matches/desfazer/${matchId}`, { method: 'PUT' });
+    request<{ mensagem?: string }>(`/matches/desfazer/${encodeURIComponent(matchId)}`, { method: 'PUT' });
 
 // ─── LikeController ───────────────────────────────────────────────────────────
 
@@ -395,14 +411,69 @@ export const resolveImageUrl = (url?: string | null): string => {
 // ─── OAuth2 ───────────────────────────────────────────────────────────────────
 
 /**
- * Retorna a URL de autenticação do Google via Spring Security OAuth2.
- * O backend redireciona para o Google e após autenticação chama
- * OAuth2SuccessHandler que gera o JWT e redireciona para /auth/callback?token=...
+ * URL de início do login Google via Spring Security OAuth2:
+ * GET /oauth2/authorization/google?nonce=<nonce>. O backend guarda o nonce junto
+ * do fluxo e, no OAuth2SuccessHandler, redireciona para
+ * /auth/callback#token=<jwt>&nonce=<nonce> (só fragmento; ?token= não é aceito).
  */
-export const getGoogleOAuthUrl = (): string =>
-    `${BASE_URL}/oauth2/authorization/google`;
+export const getGoogleOAuthUrl = (nonce: string): string =>
+    `${BASE_URL}/oauth2/authorization/google?nonce=${encodeURIComponent(nonce)}`;
+
+// ─── Proteção contra login CSRF no callback ──────────────────────────────────
+// Antes de mandar o navegador para o Google, grava um nonce no sessionStorage.
+// O /auth/callback só aceita o token se o nonce devolvido no fragmento for igual
+// ao guardado (e não tiver expirado). Um link "/auth/callback#token=<do atacante>"
+// enviado à vítima não tem o nonce dela, então não a loga na conta do atacante.
+
+const OAUTH_PENDING_KEY = 'oauth_pending';
+const OAUTH_PENDING_TTL = 10 * 60_000; // 10 min
+const NONCE_RE = /^[A-Za-z0-9-]{16,64}$/; // mesmo formato que o backend aceita
+
+const gerarNonce = (): string => {
+    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+};
+
+/** Gera e grava o nonce do login Google desta aba. Retorna null se não deu para gravar. */
+export const marcarOAuthPendente = (): string | null => {
+    try {
+        const nonce = gerarNonce();
+        sessionStorage.setItem(OAUTH_PENDING_KEY, JSON.stringify({ nonce, ts: Date.now() }));
+        return nonce;
+    } catch {
+        return null;
+    }
+};
+
+/**
+ * Consome (uso único) o nonce pendente e compara com o recebido no callback.
+ * Retorna true só se existir, não estiver expirado e for IGUAL a `recebido`.
+ * Sempre apaga a marca.
+ */
+export const consumirOAuthPendente = (recebido: string | null): boolean => {
+    try {
+        const raw = sessionStorage.getItem(OAUTH_PENDING_KEY);
+        sessionStorage.removeItem(OAUTH_PENDING_KEY);
+        if (!raw || !recebido || !NONCE_RE.test(recebido)) return false;
+        const { nonce, ts } = JSON.parse(raw) as { nonce?: unknown; ts?: unknown };
+        if (typeof nonce !== 'string' || !NONCE_RE.test(nonce)) return false;
+        if (typeof ts !== 'number') return false;
+        const idade = Date.now() - ts;
+        if (idade < 0 || idade > OAUTH_PENDING_TTL) return false;
+        return nonce === recebido;
+    } catch {
+        return false;
+    }
+};
 
 export const redirectToGoogleOAuth = (): void => {
     if (!browser) return;
-    window.location.href = getGoogleOAuthUrl();
+    const nonce = marcarOAuthPendente();
+    if (!nonce) {
+        // Sem sessionStorage o callback recusaria o token; avisa em vez de falhar calado.
+        alert('Não foi possível iniciar o login: o armazenamento do navegador está bloqueado.');
+        return;
+    }
+    window.location.href = getGoogleOAuthUrl(nonce);
 };

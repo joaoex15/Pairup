@@ -29,6 +29,8 @@
             'O Google não confirmou este e-mail. Verifique sua conta Google e tente de novo.',
         google_falhou:
             'Não foi possível concluir o login com o Google. Tente de novo.',
+        sem_nonce:
+            'O login com o Google expirou ou foi aberto em outra aba. Clique em "Entrar com Google" de novo.',
     };
 
     // ✅ Redireciona usuário já autenticado direto para /home

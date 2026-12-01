@@ -29,14 +29,21 @@ export interface LoginResponse {
 }
 
 /**
- * Retorno de GET /users/me, PUT /users/me, POST /users
- * Backend serializa User com password=null.
+ * Retorno de GET /users/me, PUT /users/me, POST /users: { id, nome, email, provider }.
  */
 export interface UserResponse {
     id:        string;
     email:     string;
     nome?:     string;
     provider?: string;
+}
+
+/**
+ * Retorno de PUT /users/me. Quando o e-mail muda, o backend revoga os tokens
+ * antigos e devolve um novo `token`, que precisa substituir o atual.
+ */
+export interface UserUpdateResponse extends UserResponse {
+    token?: string;
 }
 
 /**
@@ -68,15 +75,9 @@ export interface ImagemUploadResponse {
  * Modelo Imagem serializado dentro de PessoaPerfilDTO e PessoaCompletaDTO.
  */
 export interface ImagemResponse {
-    id:            string;
-    url:           string;
-    publicId?:     string;
-    folderPath?:   string;
-    perfil:        boolean;
-    dataUpload?:   string;
-    tamanhoBytes?: number;
-    mimeType?:     string;
-    ativa?:        boolean;
+    id:     string;
+    url:    string;
+    perfil: boolean;
 }
 
 /**
